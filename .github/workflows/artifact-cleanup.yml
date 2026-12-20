@@ -1,0 +1,127 @@
+name: Pulizia artifact - ultima build per ramo
+on:
+  push:
+    paths:
+      - '.github/workflows/artifact-cleanup.yml'
+  workflow_dispatch:
+  schedule:
+    - cron: '16 3 * * *'
+permissions:
+  actions: write
+  contents: read
+concurrency:
+  group: artifact-cleanup-${{ github.repository }}
+  cancel-in-progress: false
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPOSITORY: ${{ github.repository }}
+      REPOSITORY_ID: ${{ github.repository_id }}
+    steps:
+      - name: Mantieni gli artifact dell'ultima esecuzione per ramo
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import collections
+          import datetime
+          import json
+          import os
+          import urllib.request
+          import urllib.error
+
+          root = "https://api.github.com/repos/" + os.environ["REPOSITORY"]
+          repo_id = int(os.environ["REPOSITORY_ID"])
+          headers = {
+              "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "artifact-retention-per-branch",
+          }
+
+          def api(path, method="GET"):
+              req = urllib.request.Request(root + path, headers=headers, method=method)
+              with urllib.request.urlopen(req, timeout=30) as response:
+                  data = response.read()
+                  return json.loads(data) if data else None
+
+          def snapshot():
+              records = {}
+              page = 1
+              while True:
+                  payload = api("/actions/artifacts?per_page=100&page=" + str(page))
+                  items = payload["artifacts"]
+                  for artifact in items:
+                      records[artifact["id"]] = artifact
+                  if len(items) < 100:
+                      break
+                  page += 1
+              return list(records.values())
+
+          artifacts = snapshot()
+          groups = collections.defaultdict(list)
+          protected = 0
+          for a in artifacts:
+              run = a.get("workflow_run") or {}
+              branch = run.get("head_branch")
+              run_id = run.get("id")
+              # Never delete artifacts with missing provenance or fork provenance.
+              if a.get("expired") or not branch or not run_id or run.get("head_repository_id") != repo_id:
+                  protected += 1
+                  continue
+              groups[branch].append(a)
+
+          statuses = {}
+          def status(run_id):
+              if run_id not in statuses:
+                  try:
+                      r = api("/actions/runs/" + str(run_id))
+                      statuses[run_id] = (r.get("status"), r.get("conclusion"))
+                  except urllib.error.HTTPError as e:
+                      if e.code != 404:
+                          raise
+                      statuses[run_id] = (None, None)
+              return statuses[run_id]
+
+          def newest(items):
+              return max(items, key=lambda a: (datetime.datetime.fromisoformat(a["created_at"].replace("Z", "+00:00")), a["id"]))["workflow_run"]["id"]
+
+          candidates = []
+          for branch, items in sorted(groups.items()):
+              by_run = collections.defaultdict(list)
+              for a in items:
+                  by_run[a["workflow_run"]["id"]].append(a)
+              completed = [a for rid, aa in by_run.items() if status(rid)[0] == "completed" for a in aa]
+              successful = [a for a in completed if status(a["workflow_run"]["id"])[1] == "success"]
+              # Keep every artifact of the newest completed run. Also protect the
+              # latest successful run if the newest completed run did not succeed.
+              # Keep active/unknown runs, including their partially uploaded artifacts.
+              keep = {rid for rid in by_run if status(rid)[0] != "completed"}
+              if completed:
+                  keep.add(newest(completed))
+              if successful:
+                  keep.add(newest(successful))
+              for rid, aa in by_run.items():
+                  if rid not in keep:
+                      candidates.extend(aa)
+              print(f"Branch {branch!r}: {len(items)} artifacts, keep {sum(len(by_run[r]) for r in keep)}")
+
+          # Complete the full discovery and retention plan before deleting anything.
+          deleted = 0
+          reclaimed = 0
+          for a in candidates:
+              try:
+                  api("/actions/artifacts/" + str(a["id"]), "DELETE")
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      continue
+                  raise
+              deleted += 1
+              reclaimed += a.get("size_in_bytes", 0)
+          message = f"Artifact eliminati: {deleted}; byte recuperati: {reclaimed}; esclusi per sicurezza: {protected}"
+          print(message)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write("## Pulizia artifact\n\n" + message + "\n")
+          PY
